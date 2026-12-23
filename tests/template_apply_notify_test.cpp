@@ -5,6 +5,7 @@
 #include "config/config_service.h"
 #include "core/deferred_call.h"
 #include "tests/test_check.h"
+#include "theme/community_templates.h"
 #include "theme/palette.h"
 #include "theme/template_apply_service.h"
 
@@ -115,6 +116,85 @@ namespace {
     apply(3);
     checkOutput(ungatedOutput, "updated theme");
     checkOutput(gatedOutput, "generated theme");
+  }
+
+  // A community template that finishes downloading after the first application is rendered by the
+  // next one, even though the palette and template config did not change in between.
+  void testCommunityTemplateCachedLater(const std::filesystem::path& root) {
+    const auto output = root / "community.out";
+    writeFile(
+        root / "config" / "noctalia" / "config.toml",
+        "[theme.templates]\n"
+        "enable_builtin_templates = false\n"
+        "enable_community_templates = true\n"
+        "community_ids = [\"demo\"]\n"
+    );
+
+    ConfigService config;
+    int applications = 0;
+    TemplateApplyService service(config);
+    service.setAfterApplyCallback([&](std::string_view, bool) { ++applications; });
+
+    service.apply(paletteWith(0x888888), "dark", /*force=*/false, /*paletteChanged=*/true);
+    waitFor([&] { return applications == 1; });
+    TEST_CHECK(!std::filesystem::exists(output));
+
+    const auto dir = noctalia::theme::communityTemplateDir("demo");
+    std::filesystem::create_directories(dir);
+    writeFile(dir / "input.tmpl", "community theme\n");
+    writeFile(
+        dir / "template.toml",
+        "[templates.demo]\n"
+        "input_path = \"input.tmpl\"\n"
+        "output_path = \""
+            + output.string()
+            + "\"\n"
+    );
+    writeFile(dir / ".noctalia-cache.json", R"({"files": {"input.tmpl": "1", "template.toml": "2"}, "version": 1})");
+
+    service.apply(paletteWith(0x888888), "dark", /*force=*/false, /*paletteChanged=*/false);
+    waitFor([&] { return applications == 2; });
+    TEST_CHECK(std::filesystem::exists(output));
+  }
+
+  // A held service queues and coalesces requests; releasing the hold applies the newest once.
+  void testHoldDefersApplication(const std::filesystem::path& root) {
+    const auto fixture = root / "hold";
+    std::filesystem::create_directories(fixture);
+    const auto input = fixture / "input.tmpl";
+    const auto output = fixture / "theme.out";
+    writeFile(input, "held theme\n");
+    writeFile(
+        root / "config" / "noctalia" / "config.toml",
+        "[theme.templates]\n"
+        "enable_builtin_templates = false\n"
+        "enable_community_templates = false\n"
+        "[theme.templates.user.held]\n"
+        "input_path = \""
+            + input.string()
+            + "\"\n"
+              "output_path = \""
+            + output.string()
+            + "\"\n"
+    );
+
+    ConfigService config;
+    int applications = 0;
+    TemplateApplyService service(config);
+    service.setAfterApplyCallback([&](std::string_view, bool) { ++applications; });
+
+    service.setHeld(true);
+    service.apply(paletteWith(0x666666), "dark", /*force=*/true, /*paletteChanged=*/false);
+    service.apply(paletteWith(0x777777), "dark", /*force=*/true, /*paletteChanged=*/false);
+    settle();
+    TEST_CHECK(applications == 0);
+    TEST_CHECK(!std::filesystem::exists(output));
+
+    service.setHeld(false);
+    waitFor([&] { return applications == 1; });
+    TEST_CHECK(std::filesystem::exists(output));
+    settle();
+    TEST_CHECK(applications == 1);
   }
 
   void testHookWarnings(const std::filesystem::path& root, bool async) {
@@ -331,6 +411,8 @@ int main() {
   testHookWarnings(root, /*async=*/true);
   testHookWarnings(root, /*async=*/false);
   testUserTemplateRequiresPath(root);
+  testHoldDefersApplication(root);
+  testCommunityTemplateCachedLater(root);
 
   ::unsetenv("NOCTALIA_CONFIG_HOME");
   ::unsetenv("NOCTALIA_STATE_HOME");

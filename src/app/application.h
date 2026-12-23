@@ -112,6 +112,7 @@ namespace sdbus {
 }
 
 class LauncherPanel;
+class WallpaperPanel;
 class AccountsService;
 class BluetoothAgent;
 class BluetoothService;
@@ -222,6 +223,8 @@ private:
   void onSecretServiceCollectionChanged();
   void retrySecretServiceConsumers(bool defaultCollectionUnlocked = false);
   void scheduleNotificationShellRefresh();
+  // Holds template application while a wallpaper change is decoding or transitioning.
+  void holdTemplatesForWallpaperChange();
   // Enables the lockscreen DND option when locking and restores the pre-lock state on unlock.
   void syncLockScreenDoNotDisturb();
   void syncPolkitAgent();
@@ -381,6 +384,7 @@ private:
   PanelManager m_panelManager;
   // Owned by m_panelManager; kept raw so plugin launcher providers can be re-applied.
   LauncherPanel* m_launcherPanel = nullptr;
+  WallpaperPanel* m_wallpaperPanel = nullptr;
   // Ids of plugin-backed panels currently registered with m_panelManager, so a
   // reload can retire the previous set before registering the new one.
   std::vector<std::string> m_pluginPanelIds;
@@ -451,6 +455,7 @@ private:
   Timer m_launcherAutoPasteTimer;
   Timer m_pluginAutoUpdateTimer;
   Timer m_graphicsRecoveryTimer;
+  Timer m_templateHoldTimer;
   std::uint64_t m_greeterSyncGeneration = 0;
   int m_graphicsRecoveryAttempts = 0;
   bool m_graphicsRecoveryScheduled = false;

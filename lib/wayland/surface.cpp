@@ -82,6 +82,17 @@ namespace {
     return queue;
   }
 
+  // Keep the current batch visible to cancellation. Callbacks may destroy later surfaces or queue more work.
+  void drainQueue(std::vector<Surface*>& queue, void (Surface::*process)()) {
+    const auto count = queue.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      if (auto* surface = std::exchange(queue[i], nullptr)) {
+        (surface->*process)();
+      }
+    }
+    queue.erase(queue.begin(), queue.begin() + static_cast<std::ptrdiff_t>(count));
+  }
+
   bool idleProfileEnabled() {
     static const bool enabled = SysUtils::isEnvFlagOn(applicationEnvVar("IDLE_PROFILE").c_str());
     return enabled;
@@ -620,14 +631,21 @@ void Surface::applyViewportSource(std::uint32_t bufferWidth, std::uint32_t buffe
       static_cast<double>(effectiveScaleNumerator()) / static_cast<double>(kFractionalScaleDenominator);
   const auto maxSrcW = static_cast<double>(bufferWidth);
   const auto maxSrcH = static_cast<double>(bufferHeight);
+  const wl_fixed_t maxFixedW = wl_fixed_from_int(static_cast<int>(bufferWidth));
+  const wl_fixed_t maxFixedH = wl_fixed_from_int(static_cast<int>(bufferHeight));
   const wl_fixed_t srcW = std::clamp(
       wl_fixed_from_double(std::min(static_cast<double>(m_width) * exactScale, maxSrcW)), wl_fixed_from_int(1),
-      wl_fixed_from_int(static_cast<int>(bufferWidth))
+      maxFixedW
   );
   const wl_fixed_t srcH = std::clamp(
       wl_fixed_from_double(std::min(static_cast<double>(m_height) * exactScale, maxSrcH)), wl_fixed_from_int(1),
-      wl_fixed_from_int(static_cast<int>(bufferHeight))
+      maxFixedH
   );
+  // Unset the source rect when it covers the full buffer.
+  if (srcW == maxFixedW && srcH == maxFixedH) {
+    clearViewportSource();
+    return;
+  }
   if (srcW == m_viewportSourceWidth && srcH == m_viewportSourceHeight) {
     return;
   }
@@ -789,12 +807,13 @@ std::vector<InputRect> Surface::tessellateRoundedRect(
   // Top corner band: strips run from y..y+topBand, distFromTop grows downward.
   for (int row = 0; row < topBand; row += stripPx) {
     const int rowH = std::min(stripPx, topBand - row);
-    // Use the strip's bottom edge for the inset sample so the polygon stays inside the curve.
-    const auto sample = static_cast<float>(row + rowH);
-    const float leftInset = inset(tl, sample);
-    const float rightInset = inset(tr, sample);
-    const int rx = x + static_cast<int>(std::ceil(leftInset));
-    const int rw = w - static_cast<int>(std::ceil(leftInset)) - static_cast<int>(std::ceil(rightInset));
+    // Sample the arc at the strip's center and round to the nearest pixel, so a pixel joins the region when the curve
+    // covers its center: the region then hugs the antialiased edge instead of overshooting or undershooting it.
+    const float sample = static_cast<float>(row) + (static_cast<float>(rowH) * 0.5F);
+    const auto leftInset = static_cast<int>(std::lround(inset(tl, sample)));
+    const auto rightInset = static_cast<int>(std::lround(inset(tr, sample)));
+    const int rx = x + leftInset;
+    const int rw = w - leftInset - rightInset;
     if (rw > 0) {
       out.push_back({rx, y + row, rw, rowH});
     }
@@ -809,12 +828,12 @@ std::vector<InputRect> Surface::tessellateRoundedRect(
   for (int row = 0; row < bottomBand; row += stripPx) {
     const int rowFromTop = row;
     const int rowH = std::min(stripPx, bottomBand - rowFromTop);
-    // Sample at the strip's top edge (distance from bottom edge of the rect).
-    const auto sample = static_cast<float>(bottomBand - rowFromTop);
-    const float leftInset = inset(bl, sample);
-    const float rightInset = inset(br, sample);
-    const int rx = x + static_cast<int>(std::ceil(leftInset));
-    const int rw = w - static_cast<int>(std::ceil(leftInset)) - static_cast<int>(std::ceil(rightInset));
+    // Same center sampling, measured from the rect's bottom edge.
+    const float sample = static_cast<float>(bottomBand - rowFromTop) - (static_cast<float>(rowH) * 0.5F);
+    const auto leftInset = static_cast<int>(std::lround(inset(bl, sample)));
+    const auto rightInset = static_cast<int>(std::lround(inset(br, sample)));
+    const int rx = x + leftInset;
+    const int rw = w - leftInset - rightInset;
     if (rw > 0) {
       out.push_back({rx, middleY + middleH + rowFromTop, rw, rowH});
     }
@@ -1426,7 +1445,7 @@ void Surface::cancelQueuedFrameWork() {
     return;
   }
   auto& queue = pendingFrameWorkQueue();
-  std::erase(queue, this);
+  std::ranges::replace(queue, this, nullptr);
   m_frameWorkQueued = false;
   m_frameTickPending = false;
   m_pendingFrameDeltaMs = 0.0F;
@@ -1522,7 +1541,7 @@ void Surface::cancelQueuedRender() {
     return;
   }
   auto& queue = pendingRenderQueue();
-  std::erase(queue, this);
+  std::ranges::replace(queue, this, nullptr);
   m_renderQueued = false;
 }
 
@@ -1576,34 +1595,6 @@ SurfaceIdleProfileSnapshot Surface::takeIdleProfileSnapshot(bool reset) {
   return snapshot;
 }
 
-void Surface::drainPendingFrameWork() {
-  auto& queue = pendingFrameWorkQueue();
-  if (queue.empty()) {
-    return;
-  }
+void Surface::drainPendingFrameWork() { drainQueue(pendingFrameWorkQueue(), &Surface::processQueuedFrameWork); }
 
-  auto pending = std::move(queue);
-  queue.clear();
-  for (auto* surface : pending) {
-    if (surface == nullptr || !surface->m_frameWorkQueued) {
-      continue;
-    }
-    surface->processQueuedFrameWork();
-  }
-}
-
-void Surface::drainPendingRenders() {
-  auto& queue = pendingRenderQueue();
-  if (queue.empty()) {
-    return;
-  }
-
-  auto pending = std::move(queue);
-  queue.clear();
-  for (auto* surface : pending) {
-    if (surface == nullptr || !surface->m_renderQueued) {
-      continue;
-    }
-    surface->renderQueuedFrame();
-  }
-}
+void Surface::drainPendingRenders() { drainQueue(pendingRenderQueue(), &Surface::renderQueuedFrame); }

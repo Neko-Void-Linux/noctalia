@@ -5,7 +5,6 @@
 #include "core/scoped_timer.h"
 #include "core/ui_phase.h"
 #include "render/backend/render_backend.h"
-#include "render/core/render_math.h"
 #include "render/core/texture_handle.h"
 #include "render/core/texture_manager.h"
 #include "render/gl_shared_context.h"
@@ -80,7 +79,7 @@ void RenderContext::initialize(GlSharedContext& shared) {
   m_backend = createDefaultRenderBackend();
   m_backend->initialize(shared);
 
-  // Pango handles font fallback via Fontconfig automatically — no explicit chain.
+  // Pango handles font fallback via Fontconfig automatically; no explicit chain.
   m_backend->textureManager().probeExtensions();
   m_textRenderer.initialize(m_backend.get(), &m_backend->textureManager());
   m_glyphRenderer.initialize(
@@ -267,6 +266,15 @@ void RenderContext::measureTextCursorStopsWrappedScaled(
   m_textRenderer.measureCursorStopsWrapped(scale, text, fontSize, byteOffsets, maxWidth, outStops, font);
 }
 
+std::unique_ptr<TextSelectionLayout> RenderContext::makeTextSelectionLayoutScaled(
+    float scale, std::string_view text, float fontSize, const TextFont& font, float maxWidth, int maxLines,
+    TextAlign align, TextEllipsize ellipsize, bool markup
+) {
+  return m_textRenderer.makeTextSelectionLayout(
+      scale, text, fontSize, font, maxWidth, maxLines, align, ellipsize, markup
+  );
+}
+
 void RenderContext::measureTextCharSpansScaled(
     float scale, std::string_view text, float fontSize, const std::vector<std::size_t>& byteOffsets,
     std::vector<TextCharSpan>& outSpans, const TextFont& font
@@ -382,12 +390,6 @@ void RenderContext::renderNode(
   case NodeType::Image: {
     const auto* img = static_cast<const ImageNode*>(node);
     if (img->textureId() != 0) {
-      // Rotated or skewed transforms keep their fractional origin; snapping them jumps whole pixels per frame.
-      Mat3 imageTransform = worldTransform;
-      if (isAxisAligned(imageTransform)) {
-        imageTransform.m[6] = snapToBufferPixel(imageTransform.m[6], renderScale);
-        imageTransform.m[7] = snapToBufferPixel(imageTransform.m[7], renderScale);
-      }
       m_backend->drawImage(
           RenderImageDraw{
               .texture = img->textureId(),
@@ -406,7 +408,7 @@ void RenderContext::renderNode(
               .fitMode = static_cast<RenderImageFitMode>(img->fitMode()),
               .textureWidth = static_cast<float>(img->textureWidth()),
               .textureHeight = static_cast<float>(img->textureHeight()),
-              .transform = imageTransform,
+              .transform = worldTransform,
               .scrim = img->scrim(),
           }
       );
@@ -478,7 +480,7 @@ void RenderContext::renderNode(
     break;
   }
 
-  // Fast path: children are already in zIndex order (the common case — most
+  // Fast path: children are already in zIndex order (the common case: most
   // callers never touch zIndex, or set it identically across siblings). Skip
   // allocating/sorting a side vector and iterate the child list directly.
   // Only fall back to the sorted copy when there's an actual out-of-order
@@ -542,7 +544,7 @@ void RenderContext::cleanup() {
     m_backend->makeCurrentNoSurface();
   }
 
-  // Text renderers first — they destroy GL textures and need a current context.
+  // Text renderers first: they destroy GL textures and need a current context.
   m_textRenderer.cleanup();
   m_glyphRenderer.cleanup();
 

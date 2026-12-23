@@ -3,6 +3,7 @@
 #include "core/input/shortcut_keysym.h"
 #include "core/log.h"
 #include "cursor-shape-v1-client-protocol.h"
+#include "render/scene/input_dispatcher.h"
 
 #include <algorithm>
 #include <clocale>
@@ -474,7 +475,9 @@ void WaylandSeat::handlePointerFrame(void* data, wl_pointer* /*pointer*/) {
     case PointerEvent::Type::Leave:
       break;
     }
-
+    if (event.type == PointerEvent::Type::Button && event.pressed) {
+      InputDispatcher::notePointerPress();
+    }
     self->m_pointerEventCallback(event);
   }
 }
@@ -492,10 +495,8 @@ void WaylandSeat::handleTouchDown(
   }
   self->m_activeTouchId = id;
   self->m_touchSurface = surface;
-  self->m_lastPointerSurface = surface;
-  self->m_lastPointerX = wl_fixed_to_double(x);
-  self->m_lastPointerY = wl_fixed_to_double(y);
-  self->m_hasPointerPosition = true;
+  self->m_touchX = wl_fixed_to_double(x);
+  self->m_touchY = wl_fixed_to_double(y);
   self->m_lastSerial = serial;
   self->m_lastInputSource = InputSource::Touch;
   self->m_pendingTouchEvents.push_back(
@@ -503,8 +504,8 @@ void WaylandSeat::handleTouchDown(
           .type = PointerEvent::Type::Enter,
           .serial = serial,
           .surface = surface,
-          .sx = self->m_lastPointerX,
-          .sy = self->m_lastPointerY,
+          .sx = self->m_touchX,
+          .sy = self->m_touchY,
           .time = time,
           .touch = true,
       }
@@ -514,8 +515,8 @@ void WaylandSeat::handleTouchDown(
           .type = PointerEvent::Type::Button,
           .serial = serial,
           .surface = surface,
-          .sx = self->m_lastPointerX,
-          .sy = self->m_lastPointerY,
+          .sx = self->m_touchX,
+          .sy = self->m_touchY,
           .time = time,
           .button = BTN_LEFT,
           .pressed = true,
@@ -538,8 +539,8 @@ void WaylandSeat::handleTouchUp(
           .type = PointerEvent::Type::Button,
           .serial = serial,
           .surface = surface,
-          .sx = self->m_lastPointerX,
-          .sy = self->m_lastPointerY,
+          .sx = self->m_touchX,
+          .sy = self->m_touchY,
           .time = time,
           .button = BTN_LEFT,
           .pressed = false,
@@ -556,8 +557,6 @@ void WaylandSeat::handleTouchUp(
   );
   self->m_activeTouchId = -1;
   self->m_touchSurface = nullptr;
-  self->m_lastPointerSurface = nullptr;
-  self->m_hasPointerPosition = false;
 }
 
 void WaylandSeat::handleTouchMotion(
@@ -567,14 +566,14 @@ void WaylandSeat::handleTouchMotion(
   if (id != self->m_activeTouchId) {
     return;
   }
-  self->m_lastPointerX = wl_fixed_to_double(x);
-  self->m_lastPointerY = wl_fixed_to_double(y);
+  self->m_touchX = wl_fixed_to_double(x);
+  self->m_touchY = wl_fixed_to_double(y);
   self->m_pendingTouchEvents.push_back(
       PointerEvent{
           .type = PointerEvent::Type::Motion,
           .surface = self->m_touchSurface,
-          .sx = self->m_lastPointerX,
-          .sy = self->m_lastPointerY,
+          .sx = self->m_touchX,
+          .sy = self->m_touchY,
           .time = time,
           .touch = true,
       }
@@ -601,7 +600,9 @@ void WaylandSeat::handleTouchFrame(void* data, wl_touch* /*touch*/) {
     case PointerEvent::Type::Leave:
       break;
     }
-
+    if (event.type == PointerEvent::Type::Button && event.pressed) {
+      InputDispatcher::notePointerPress();
+    }
     self->m_pointerEventCallback(event);
   }
 }
@@ -614,8 +615,6 @@ void WaylandSeat::handleTouchCancel(void* data, wl_touch* /*touch*/) {
   auto* surface = self->m_touchSurface;
   self->m_activeTouchId = -1;
   self->m_touchSurface = nullptr;
-  self->m_lastPointerSurface = nullptr;
-  self->m_hasPointerPosition = false;
   self->m_pendingTouchEvents.clear();
 
   if (self->m_pointerEventCallback) {
@@ -789,6 +788,12 @@ void WaylandSeat::handleKeyboardKey(
       return;
     } else if (status == XKB_COMPOSE_CANCELLED) {
       xkb_compose_state_reset(self->m_composeState);
+      if (sym == XKB_KEY_BackSpace) {
+        // Cancel even sequences without a visible preview, without starting Backspace repeat.
+        self->bumpUserActivity();
+        self->m_keyboardEventCallback(KeyboardEvent{.key = key, .modifiers = mods, .pressed = true, .preedit = true});
+        return;
+      }
     }
     // XKB_COMPOSE_NOTHING → pass through normally
   }
@@ -802,7 +807,7 @@ void WaylandSeat::handleKeyboardKey(
 
   // Set up repeat state BEFORE dispatching, so the callback can authoritatively
   // cancel it via stopKeyRepeat() if the key press causes a state transition
-  // (e.g. lockscreen unlock) that makes the held key irrelevant.
+  // that makes the held key irrelevant.
   const bool keyRepeats = self->m_xkbKeymap == nullptr || xkb_keymap_key_repeats(self->m_xkbKeymap, xkbKeycode) != 0;
   if (pressed && self->m_repeatRate > 0 && keyRepeats) {
     self->m_repeatKey =
@@ -814,6 +819,9 @@ void WaylandSeat::handleKeyboardKey(
     self->m_repeatActive = false;
   }
 
+  if (pressed) {
+    InputDispatcher::noteKeyPress(sym);
+  }
   self->bumpUserActivity();
   self->m_keyboardEventCallback(
       KeyboardEvent{
@@ -877,6 +885,7 @@ void WaylandSeat::repeatTick() {
   if (now < m_repeatNextFire) {
     return;
   }
+  InputDispatcher::noteKeyPress(m_repeatKey.sym);
   bumpUserActivity();
   m_keyboardEventCallback(m_repeatKey);
   m_repeatInDelay = false;

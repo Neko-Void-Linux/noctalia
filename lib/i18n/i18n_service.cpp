@@ -46,8 +46,9 @@ namespace i18n {
   } // namespace
 
   Service& Service::instance() {
-    static Service s_instance;
-    return s_instance;
+    // Background workers can still translate errors during process teardown.
+    static auto* s_instance = new Service;
+    return *s_instance;
   }
 
   bool Service::loadCatalog(std::string_view lang, Catalog& out) const {
@@ -84,6 +85,7 @@ namespace i18n {
 
     if (candidate.empty() || candidate == "en") {
       m_active.clear();
+      std::scoped_lock lock(m_languageMutex);
       m_language = "en";
       m_rtl = false;
       kLog.info("language: en");
@@ -92,6 +94,7 @@ namespace i18n {
 
     for (const std::string& lang : detail::catalogLanguageCandidates(candidate)) {
       if (loadCatalog(lang, m_active)) {
+        std::scoped_lock lock(m_languageMutex);
         m_language = lang;
         m_rtl = detail::isRtlLanguage(m_language);
         if (lang == candidate) {
@@ -105,6 +108,7 @@ namespace i18n {
 
     kLog.warn("no catalog for '{}', falling back to English", candidate);
     m_active.clear();
+    std::scoped_lock lock(m_languageMutex);
     m_language = "en";
     m_rtl = false;
   }
@@ -116,6 +120,11 @@ namespace i18n {
       return;
     }
     init(lang);
+  }
+
+  std::string Service::language() const {
+    std::scoped_lock lock(m_languageMutex);
+    return m_language;
   }
 
   std::string_view Service::lookup(std::string_view dottedKey) const {
